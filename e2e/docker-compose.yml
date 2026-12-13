@@ -1,0 +1,39 @@
+# Two proxies share one emulator: "proxy" has generous limits, "proxycap" a daily cap of 5.
+x-proxy: &proxy
+  build: {context: ., dockerfile: Dockerfile.proxy}
+  depends_on: [emulator]
+  environment: &env
+    AV_API_KEY: e2e-test-key-7f3a9c
+    AV_UPSTREAM: http://emulator:9000
+    AV_CACHE_DIR: /data
+    AV_LISTEN: ":8080"
+    AV_RETRIES: "2"
+    AV_RETRY_BACKOFF: 50ms
+    AV_MAX_WAIT: 2s
+    AV_PENALTY: 3s
+    AV_TTL: "quote=2s,series=1h,default=1h"
+
+services:
+  emulator:
+    build: {context: ., dockerfile: Dockerfile.emulator}
+    environment: {EMU_KEY: e2e-test-key-7f3a9c}
+    ports: ["127.0.0.1:19100:9000"]
+  proxy:
+    <<: *proxy
+    environment:
+      <<: *env
+      AV_MIN_INTERVAL: 100ms
+      AV_DAILY_CAP: "0"
+    volumes: ["cache:/data"]
+    ports: ["127.0.0.1:18180:8080"]
+  proxycap:
+    <<: *proxy
+    environment:
+      <<: *env
+      AV_MIN_INTERVAL: 10ms
+      AV_DAILY_CAP: "5"
+    volumes: ["capcache:/data"]
+    ports: ["127.0.0.1:18181:8080"]
+volumes:
+  cache: {}
+  capcache: {}

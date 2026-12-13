@@ -1,0 +1,8 @@
+FROM alpine:3.20 AS certs
+RUN apk add --no-cache ca-certificates
+
+# scratch has no CA bundle, and the real Alpha Vantage is https
+FROM scratch
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY build/avproxy /avproxy
+ENTRYPOINT ["/avproxy"]
