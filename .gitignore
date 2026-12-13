@@ -1,0 +1,8 @@
+# the API key and local config - never commit
+*.key
+*.local.*
+/avproxy
+/cache/
+/e2e/build/
+*.test
+*.out
