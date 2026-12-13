@@ -417,6 +417,66 @@ func TestE15ConcurrentMixAcrossTTL(t *testing.T) {
 	}
 }
 
+func TestE16ImmutablePastMonth(t *testing.T) {
+	fresh(t)
+	now := time.Now().UTC()
+	thisMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	q := func(m time.Time) string {
+		return "/query?function=TIME_SERIES_INTRADAY&symbol=E16&interval=5min&month=" + m.Format("2006-01")
+	}
+	past, running := q(thisMonth.AddDate(0, -1, 0)), q(thisMonth)
+	expectCache(t, get(t, proxyURL, past), "MISS")
+	expectCache(t, get(t, proxyURL, running), "MISS")
+	time.Sleep(2200 * time.Millisecond)               // intraday is quote class: 2 s here
+	expectCache(t, get(t, proxyURL, past), "HIT")     // the month has ended: never expires
+	expectCache(t, get(t, proxyURL, running), "MISS") // still running: normal TTL
+	expectCalls(t, 3)
+	if r := get(t, proxyURL, past, "X-Cache-Control", "no-cache"); r.cache() != "MISS" {
+		t.Fatalf("no-cache must refresh: %s", r.cache())
+	}
+}
+
+func countPoints(t *testing.T, body string) (n int, first, last string, size string) {
+	t.Helper()
+	var v struct {
+		Meta map[string]string          `json:"Meta Data"`
+		TS   map[string]json.RawMessage `json:"Time Series (Daily)"`
+	}
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		t.Fatalf("bad json: %v", err)
+	}
+	i, j := strings.Index(body, `"20`), strings.LastIndex(body, `"20`)
+	return len(v.TS), body[i+1 : i+11], body[j+1 : j+11], v.Meta["4. Output Size"]
+}
+
+func TestE17CompactFromFull(t *testing.T) {
+	fresh(t)
+	full := get(t, proxyURL, "/query?function=TIME_SERIES_DAILY&symbol=E17&outputsize=full")
+	expectCache(t, full, "MISS")
+	if n, _, _, size := countPoints(t, full.Body); n != 250 || size != "Full size" {
+		t.Fatalf("full: %d %s", n, size)
+	}
+	for _, q := range []string{"&outputsize=compact", ""} {
+		r := get(t, proxyURL, "/query?function=TIME_SERIES_DAILY&symbol=E17"+q)
+		expectCache(t, r, "HIT")
+		n, first, _, size := countPoints(t, r.Body)
+		if n != 100 || size != "Compact" || first != "2026-12-11" {
+			t.Fatalf("%q: points=%d size=%s newest=%s", q, n, size, first)
+		}
+	}
+	csv := "/query?function=TIME_SERIES_DAILY&symbol=E17&datatype=csv"
+	expectCache(t, get(t, proxyURL, csv+"&outputsize=full"), "MISS")
+	r := get(t, proxyURL, csv)
+	expectCache(t, r, "HIT")
+	if r.H.Get("X-Cache-Derived") != "full" || strings.Count(r.Body, "\n") != 101 || r.H.Get("Content-Type") != "text/csv" {
+		t.Fatalf("csv: derived=%q lines=%d", r.H.Get("X-Cache-Derived"), strings.Count(r.Body, "\n"))
+	}
+	expectCalls(t, 2) // one JSON full, one CSV full; both compacts were free
+	// the other way round it cannot work
+	expectCache(t, get(t, proxyURL, "/query?function=TIME_SERIES_DAILY&symbol=E17B"), "MISS")
+	expectCache(t, get(t, proxyURL, "/query?function=TIME_SERIES_DAILY&symbol=E17B&outputsize=full"), "MISS")
+}
+
 // Runs last: the logs of both proxies must not contain any key.
 func TestE14NoKeyInLogs(t *testing.T) {
 	out, err := compose("logs", "proxy", "proxycap")

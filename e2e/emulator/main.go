@@ -30,6 +30,11 @@ func (e *emu) reset() {
 	e.keysSeen, e.byFn, e.bySymbol = map[string]int{}, map[string]int{}, map[string]int{}
 }
 
+// day returns the date i days before a fixed latest trading day.
+func day(i int) string {
+	return time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC).AddDate(0, 0, -i).Format("2006-01-02")
+}
+
 func base(sym string) float64 {
 	h := fnv.New32a()
 	h.Write([]byte(sym))
@@ -71,8 +76,19 @@ func (e *emu) query(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	price := base(sym) + float64(seq)/10000 // the sequence shows which fetch produced a body
+	n, size := 100, "Compact"
+	if q.Get("outputsize") == "full" {
+		n, size = 250, "Full size"
+	}
 	if q.Get("datatype") == "csv" || fn == "LISTING_STATUS" {
 		w.Header().Set("Content-Type", "text/csv")
+		if fn == "TIME_SERIES_DAILY" {
+			fmt.Fprint(w, "timestamp,open,high,low,close,volume\n")
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(w, "%s,%.4f,%.4f,%.4f,%.4f,%d\n", day(i), price, price, price, price, 1000+seq)
+			}
+			return
+		}
 		fmt.Fprintf(w, "timestamp,open,high,low,close,volume\n2025-01-03,%.4f,%.4f,%.4f,%.4f,%d\n2025-01-02,1,2,0.5,1.5,100\n", price, price, price, price, 1000+seq)
 		return
 	}
@@ -81,12 +97,15 @@ func (e *emu) query(w http.ResponseWriter, r *http.Request) {
 	case "GLOBAL_QUOTE":
 		json.NewEncoder(w).Encode(map[string]any{"Global Quote": map[string]string{
 			"01. symbol": strings.ToUpper(sym), "05. price": fmt.Sprintf("%.4f", price), "09. change": "0.1000"}})
-	case "TIME_SERIES_DAILY":
-		json.NewEncoder(w).Encode(map[string]any{
-			"Meta Data": map[string]string{"1. Information": "Daily Prices", "2. Symbol": strings.ToUpper(sym)},
-			"Time Series (Daily)": map[string]map[string]string{
-				"2025-01-03": {"1. open": fmt.Sprintf("%.4f", price), "4. close": fmt.Sprintf("%.4f", price)},
-				"2025-01-02": {"1. open": "1.0", "4. close": "1.5"}}})
+	case "TIME_SERIES_DAILY": // newest first, like the real API
+		fmt.Fprintf(w, `{"Meta Data":{"1. Information":"Daily Prices","2. Symbol":%q,"4. Output Size":%q},"Time Series (Daily)":{`, strings.ToUpper(sym), size)
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				fmt.Fprint(w, ",")
+			}
+			fmt.Fprintf(w, `%q:{"1. open":"%.4f","4. close":"%.4f"}`, day(i), price, price)
+		}
+		fmt.Fprint(w, "}}")
 	default:
 		json.NewEncoder(w).Encode(map[string]any{"function": fn, "symbol": sym, "interval": q.Get("interval"), "price": price})
 	}

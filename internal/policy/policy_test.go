@@ -69,3 +69,60 @@ func TestClassify(t *testing.T) {
 		}
 	}
 }
+
+func TestKeyDefaults(t *testing.T) {
+	k := func(kv ...string) string {
+		q := url.Values{}
+		for i := 0; i < len(kv); i += 2 {
+			q.Set(kv[i], kv[i+1])
+		}
+		key, _, _ := Key(q)
+		return key
+	}
+	if k("function", "TIME_SERIES_DAILY", "symbol", "IBM") != k("function", "TIME_SERIES_DAILY", "symbol", "IBM", "outputsize", "Compact") {
+		t.Fatal("missing outputsize must equal compact")
+	}
+	if k("function", "TIME_SERIES_DAILY", "symbol", "IBM") == k("function", "TIME_SERIES_DAILY", "symbol", "IBM", "outputsize", "full") {
+		t.Fatal("full must differ")
+	}
+	if k("function", "GLOBAL_QUOTE", "symbol", "IBM") != k("function", "GLOBAL_QUOTE", "symbol", "IBM", "datatype", "JSON") {
+		t.Fatal("datatype=json is the default")
+	}
+	if k("function", "GLOBAL_QUOTE", "symbol", "IBM") == k("function", "GLOBAL_QUOTE", "symbol", "IBM", "datatype", "csv") {
+		t.Fatal("csv must differ")
+	}
+	if k("function", "GLOBAL_QUOTE", "symbol", "IBM") != "function=GLOBAL_QUOTE&symbol=IBM" {
+		t.Fatal("functions without outputsize must not get one")
+	}
+}
+
+func TestImmutable(t *testing.T) {
+	now := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC)
+	cases := []struct {
+		fn   string
+		q    string
+		want bool
+	}{
+		{"TIME_SERIES_INTRADAY", "month=2026-11", true},
+		{"TIME_SERIES_INTRADAY", "month=2000-01", true},
+		{"TIME_SERIES_INTRADAY", "month=2026-12", false}, // still running
+		{"TIME_SERIES_INTRADAY", "month=2027-01", false},
+		{"TIME_SERIES_INTRADAY", "interval=5min", false},
+		{"TIME_SERIES_INTRADAY", "month=garbage", false},
+		{"TIME_SERIES_DAILY", "month=2026-01", false}, // only functions where month means a fixed period
+		{"HISTORICAL_OPTIONS", "date=2026-12-12", true},
+		{"HISTORICAL_OPTIONS", "date=2026-12-13", false},
+		{"HISTORICAL_OPTIONS", "", false},
+		{"EARNINGS_CALL_TRANSCRIPT", "quarter=2025Q1", true},
+		{"EARNINGS_CALL_TRANSCRIPT", "quarter=2026Q2", true},  // ended 2026-06-30, +120 days = 2026-10-29
+		{"EARNINGS_CALL_TRANSCRIPT", "quarter=2026Q3", false}, // transcript may not exist yet
+		{"EARNINGS_CALL_TRANSCRIPT", "quarter=2026Q9", false},
+		{"GLOBAL_QUOTE", "", false},
+	}
+	for _, c := range cases {
+		q, _ := url.ParseQuery(c.q)
+		if got := Immutable(c.fn, q, now); got != c.want {
+			t.Errorf("%s %s: got %v want %v", c.fn, c.q, got, c.want)
+		}
+	}
+}

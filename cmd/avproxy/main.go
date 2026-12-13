@@ -99,6 +99,7 @@ func main() {
 	backoff := flag.Duration("retry-backoff", envDur("AV_RETRY_BACKOFF", time.Second), "back-off between retries (multiplied by the attempt)")
 	timeout := flag.Duration("timeout", envDur("AV_TIMEOUT", 30*time.Second), "per upstream attempt")
 	ttlSpec := flag.String("ttl", env("AV_TTL", ""), "TTL overrides: NAME=duration,... NAME is a function or a class (quote, series, fundamental, economic, default)")
+	immutable := flag.Bool("immutable", env("AV_IMMUTABLE", "true") != "false", "cache answers about ended periods (past month, date, quarter) forever")
 	flag.Parse()
 
 	key, err := loadKey(*keyFile)
@@ -116,7 +117,7 @@ func main() {
 	lim := limiter.New(*minInterval, *dailyCap, *maxWait, filepath.Join(*dir, "limiter.json"), nil)
 	srv := proxy.New(proxy.Config{
 		Upstream: *upstream, APIKey: key, TTL: ttl, Retries: *retries, RetryBackoff: *backoff,
-		Timeout: *timeout, Penalty: *penalty, Log: log.Default(),
+		Timeout: *timeout, Penalty: *penalty, NoImmutable: !*immutable, Log: log.Default(),
 	}, st, lim)
 
 	hs := &http.Server{Addr: *listen, Handler: srv, ReadHeaderTimeout: 10 * time.Second}

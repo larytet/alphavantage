@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
@@ -53,6 +54,14 @@ func newUpstream(t *testing.T) *upstream {
 		case "garbage":
 			io.WriteString(w, "<html>oops</html>")
 		default:
+			if r.URL.Query().Get("function") == "TIME_SERIES_DAILY" && r.URL.Query().Get("datatype") != "csv" {
+				n, size := 100, "Compact"
+				if r.URL.Query().Get("outputsize") == "full" {
+					n, size = 250, "Full size"
+				}
+				io.WriteString(w, dailySeries(n, size))
+				return
+			}
 			if r.URL.Query().Get("datatype") == "csv" {
 				w.Header().Set("Content-Type", "text/csv")
 				io.WriteString(w, "timestamp,close\n2025-01-02,1.5\n")
@@ -64,6 +73,29 @@ func newUpstream(t *testing.T) *upstream {
 	}))
 	t.Cleanup(u.srv.Close)
 	return u
+}
+
+func dailySeries(n int, size string) string {
+	var b strings.Builder
+	b.WriteString(`{"Meta Data":{"2. Symbol":"IBM","4. Output Size":"` + size + `"},"Time Series (Daily)":{`)
+	d := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`"` + d.AddDate(0, 0, -i).Format("2006-01-02") + `":{"4. close":"1.5"}`)
+	}
+	return b.String() + "}}"
+}
+
+func points(t *testing.T, body string) int {
+	var v struct {
+		TS map[string]any `json:"Time Series (Daily)"`
+	}
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		t.Fatalf("bad json: %v", err)
+	}
+	return len(v.TS)
 }
 
 type rig struct {
@@ -340,5 +372,119 @@ func BenchmarkHit(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/query?function=GLOBAL_QUOTE&symbol=IBM", nil))
+	}
+}
+
+func TestImmutablePastPeriodNeverExpires(t *testing.T) {
+	r := newRig(t, 0, 0)
+	past := "/query?function=TIME_SERIES_INTRADAY&symbol=IBM&interval=5min&month=2025-11" // quote class: 1 min TTL
+	live := "/query?function=TIME_SERIES_INTRADAY&symbol=IBM&interval=5min&month=2026-01" // the clock is in January 2026
+	r.get(t, past)
+	r.get(t, live)
+	r.clk.add(400 * 24 * time.Hour) // far beyond every TTL and the 24 h stale window
+	if w := r.get(t, past); xc(w) != "HIT" {
+		t.Fatalf("past month must stay cached, got %s", xc(w))
+	}
+	if r.u.calls.Load() != 2 {
+		t.Fatalf("calls=%d", r.u.calls.Load())
+	}
+	// the other month is in the past by now, but it was stored as a running month with the normal TTL
+	if w := r.get(t, live); xc(w) == "HIT" {
+		t.Fatal("a month that was still running when fetched must expire")
+	}
+	if w := r.get(t, past, "X-Cache-Control", "no-cache"); xc(w) != "MISS" {
+		t.Fatalf("no-cache must refresh an immutable entry, got %s", xc(w))
+	}
+}
+
+func TestImmutableCanBeDisabled(t *testing.T) {
+	r := newRig(t, 0, 0)
+	r.h.cfg.NoImmutable = true
+	q := "/query?function=TIME_SERIES_INTRADAY&symbol=IBM&interval=5min&month=2025-11"
+	r.get(t, q)
+	r.clk.add(2 * time.Minute)
+	if w := r.get(t, q); xc(w) != "MISS" {
+		t.Fatalf("got %s", xc(w))
+	}
+}
+
+func TestImmutableRespectsTTLZero(t *testing.T) {
+	r := newRig(t, 0, 0)
+	r.h.cfg.TTL = map[string]time.Duration{"TIME_SERIES_INTRADAY": 0}
+	q := "/query?function=TIME_SERIES_INTRADAY&symbol=IBM&month=2025-11"
+	r.get(t, q)
+	if w := r.get(t, q); xc(w) != "MISS" {
+		t.Fatalf("ttl 0 means do not cache, got %s", xc(w))
+	}
+}
+
+func TestCompactDerivedFromFull(t *testing.T) {
+	r := newRig(t, 0, 0)
+	full := r.get(t, "/query?function=TIME_SERIES_DAILY&symbol=IBM&outputsize=full")
+	if xc(full) != "MISS" || points(t, full.Body.String()) != 250 {
+		t.Fatalf("full: %s %d", xc(full), points(t, full.Body.String()))
+	}
+	w := r.get(t, "/query?function=TIME_SERIES_DAILY&symbol=IBM&outputsize=compact")
+	if xc(w) != "HIT" || w.Header().Get("X-Cache-Derived") != "full" || points(t, w.Body.String()) != 100 ||
+		!strings.Contains(w.Body.String(), `"Compact"`) || w.Header().Get("X-Cache-Upstream-Calls") != "0" {
+		t.Fatalf("compact: %s derived=%q points=%d", xc(w), w.Header().Get("X-Cache-Derived"), points(t, w.Body.String()))
+	}
+	// compact is the default, so this is the same entry, now stored: an ordinary hit
+	if w := r.get(t, "/query?function=TIME_SERIES_DAILY&symbol=IBM"); xc(w) != "HIT" || w.Header().Get("X-Cache-Derived") != "" || points(t, w.Body.String()) != 100 {
+		t.Fatalf("default: %s derived=%q", xc(w), w.Header().Get("X-Cache-Derived"))
+	}
+	if r.u.calls.Load() != 1 {
+		t.Fatalf("calls=%d", r.u.calls.Load())
+	}
+	if !strings.Contains(r.get(t, "/_proxy/metrics").Body.String(), "avproxy_derived_total 1") {
+		t.Fatal("derived counter")
+	}
+}
+
+func TestCompactNotDerivedWhenFullIsMissingOrExpired(t *testing.T) {
+	r := newRig(t, 0, 0)
+	// compact first: full cannot be derived from it
+	r.get(t, "/query?function=TIME_SERIES_DAILY&symbol=IBM")
+	if w := r.get(t, "/query?function=TIME_SERIES_DAILY&symbol=IBM&outputsize=full"); xc(w) != "MISS" || points(t, w.Body.String()) != 250 {
+		t.Fatalf("full after compact: %s", xc(w))
+	}
+	// an expired full is not a source: the series TTL is 1 h
+	r2 := newRig(t, 0, 0)
+	r2.get(t, "/query?function=TIME_SERIES_DAILY&symbol=IBM&outputsize=full")
+	r2.clk.add(2 * time.Hour)
+	if w := r2.get(t, "/query?function=TIME_SERIES_DAILY&symbol=IBM"); xc(w) != "MISS" || w.Header().Get("X-Cache-Derived") != "" {
+		t.Fatalf("expired full: %s", xc(w))
+	}
+	// other symbols and other functions are not sources either
+	r3 := newRig(t, 0, 0)
+	r3.get(t, "/query?function=TIME_SERIES_DAILY&symbol=IBM&outputsize=full")
+	if w := r3.get(t, "/query?function=TIME_SERIES_DAILY&symbol=MSFT"); xc(w) != "MISS" {
+		t.Fatalf("other symbol: %s", xc(w))
+	}
+	// no-cache bypasses derivation
+	if w := r3.get(t, "/query?function=TIME_SERIES_DAILY&symbol=IBM", "X-Cache-Control", "no-cache"); xc(w) != "MISS" {
+		t.Fatalf("no-cache: %s", xc(w))
+	}
+}
+
+func TestCompactDerivedCSV(t *testing.T) {
+	r := newRig(t, 0, 0)
+	r.u.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		r.u.calls.Add(1)
+		w.Header().Set("Content-Type", "text/csv")
+		var b strings.Builder
+		b.WriteString("timestamp,close\n")
+		for i := 0; i < 250; i++ {
+			b.WriteString("2026-01-01," + strings.Repeat("9", 1) + "\n")
+		}
+		io.WriteString(w, b.String())
+	})
+	r.get(t, "/query?function=TIME_SERIES_DAILY&symbol=IBM&outputsize=full&datatype=csv")
+	w := r.get(t, "/query?function=TIME_SERIES_DAILY&symbol=IBM&datatype=csv")
+	if xc(w) != "HIT" || w.Header().Get("X-Cache-Derived") != "full" || strings.Count(w.Body.String(), "\n") != 101 || w.Header().Get("Content-Type") != "text/csv" {
+		t.Fatalf("%s lines=%d ct=%q", xc(w), strings.Count(w.Body.String(), "\n"), w.Header().Get("Content-Type"))
+	}
+	if r.u.calls.Load() != 1 {
+		t.Fatal("calls")
 	}
 }

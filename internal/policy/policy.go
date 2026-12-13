@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -84,6 +85,9 @@ func TTL(fn string, overrides map[string]time.Duration) time.Duration {
 	return DefaultTTL[c]
 }
 
+// outputSizeFns accept outputsize=compact|full; compact (the default) is the latest 100 points.
+var outputSizeFns = set(`TIME_SERIES_INTRADAY TIME_SERIES_DAILY TIME_SERIES_DAILY_ADJUSTED FX_DAILY FX_INTRADAY`)
+
 var upperParams = map[string]bool{"symbol": true, "from_symbol": true, "to_symbol": true, "symbols": true, "market": true}
 
 // Key builds the cache key and the normalised parameters to send upstream.
@@ -106,7 +110,51 @@ func Key(q url.Values) (key string, norm url.Values, fn string) {
 		}
 	}
 	fn = norm.Get("function")
+	// Defaults that upstream applies anyway, so that spelling them out hits the same entry.
+	if v := strings.ToLower(norm.Get("datatype")); v == "json" {
+		norm.Del("datatype")
+	} else if v != "" {
+		norm.Set("datatype", v)
+	}
+	if outputSizeFns[fn] {
+		if v := strings.ToLower(norm.Get("outputsize")); v == "" {
+			norm.Set("outputsize", "compact")
+		} else {
+			norm.Set("outputsize", v)
+		}
+	}
 	return norm.Encode(), norm, fn
+}
+
+// Forever is the lifetime of an entry that can never change.
+const Forever = 50 * 365 * 24 * time.Hour
+
+// Immutable reports whether the answer is about a period that has ended, so the
+// cached copy never needs refreshing: a past month of intraday data, a past day of
+// historical options, or the transcript of a quarter that ended long ago.
+// One caveat: split-adjusted intraday data would change after a later split;
+// X-Cache-Control: no-cache refreshes such an entry.
+func Immutable(fn string, q url.Values, now time.Time) bool {
+	now = now.UTC()
+	switch fn {
+	case "TIME_SERIES_INTRADAY":
+		if m, err := time.Parse("2006-01", q.Get("month")); err == nil {
+			return m.Before(time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC))
+		}
+	case "HISTORICAL_OPTIONS":
+		if d, err := time.Parse("2006-01-02", q.Get("date")); err == nil {
+			return d.Before(time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC))
+		}
+	case "EARNINGS_CALL_TRANSCRIPT":
+		qs := q.Get("quarter")
+		if len(qs) == 6 && qs[4] == 'Q' && qs[5] >= '1' && qs[5] <= '4' {
+			if y, err := strconv.Atoi(qs[:4]); err == nil {
+				end := time.Date(y, time.Month(int(qs[5]-'0')*3+1), 1, 0, 0, 0, 0, time.UTC) // first day after the quarter
+				return now.After(end.AddDate(0, 0, 120))                                     // transcripts appear weeks later
+			}
+		}
+	}
+	return false
 }
 
 // Verdict says what a response body is.

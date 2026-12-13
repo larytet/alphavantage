@@ -32,6 +32,7 @@ type Config struct {
 	RetryBackoff time.Duration
 	Timeout      time.Duration // per upstream attempt
 	Penalty      time.Duration // pause after an upstream rate-limit message
+	NoImmutable  bool          // true: past-period answers get the normal TTL instead of never expiring
 	Log          *log.Logger
 	Now          func() time.Time
 	Client       *http.Client
@@ -76,7 +77,7 @@ type Server struct {
 
 	requests, hit, miss, stale, bypass atomic.Int64
 	upstreamCalls, upstreamErrors      atomic.Int64
-	refused, clientErrors              atomic.Int64
+	refused, clientErrors, derived     atomic.Int64
 }
 
 // New returns a Server. Missing optional settings get defaults.
@@ -151,6 +152,12 @@ func (s *Server) query(w http.ResponseWriter, r *http.Request) {
 	cc := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Cache-Control")))
 	e, have := s.st.Get(key)
 	fresh := have && s.cfg.Now().Before(e.Expires)
+	if !fresh && cc != "no-cache" {
+		if d, ok := s.deriveCompact(key, norm, fn); ok {
+			e, have, fresh = d, true, true
+			w.Header().Set("X-Cache-Derived", "full")
+		}
+	}
 
 	var cacheResult string
 	var calls int
@@ -295,8 +302,11 @@ func (s *Server) lead(key string, norm url.Values, fn string, force bool) result
 		}
 		switch policy.Classify(body) {
 		case policy.OK:
-			ttl := policy.TTL(fn, s.cfg.TTL)
 			now := s.cfg.Now()
+			ttl := policy.TTL(fn, s.cfg.TTL)
+			if ttl > 0 && !s.cfg.NoImmutable && policy.Immutable(fn, norm, now) {
+				ttl = policy.Forever
+			}
 			e := store.Entry{Key: key, Fetched: now, Expires: now.Add(ttl), ContentType: ct, Body: body}
 			if ttl > 0 {
 				if err := s.st.Put(e); err != nil {
@@ -318,6 +328,34 @@ func (s *Server) lead(key string, norm url.Values, fn string, force bool) result
 		return res
 	}
 	return res
+}
+
+// deriveCompact answers an outputsize=compact request from a fresh outputsize=full
+// entry of the same series, without an upstream call. The derived answer is stored
+// with the lifetime of the full one.
+func (s *Server) deriveCompact(key string, norm url.Values, fn string) (store.Entry, bool) {
+	if !policy.CanDeriveCompact(fn, norm) {
+		return store.Entry{}, false
+	}
+	fullNorm := url.Values{}
+	for k, v := range norm {
+		fullNorm[k] = v
+	}
+	fullNorm.Set("outputsize", "full")
+	full, ok := s.st.Get(fullNorm.Encode())
+	if !ok || !s.cfg.Now().Before(full.Expires) {
+		return store.Entry{}, false
+	}
+	body, ok := policy.DeriveCompact(full.Body)
+	if !ok {
+		return store.Entry{}, false
+	}
+	d := store.Entry{Key: key, Fetched: full.Fetched, Expires: full.Expires, ContentType: full.ContentType, Body: body}
+	if err := s.st.Put(d); err != nil {
+		s.cfg.Log.Printf("cache write failed: %v", s.redact(err.Error()))
+	}
+	s.derived.Add(1)
+	return d, true
 }
 
 func (s *Server) call(norm url.Values) (int, string, []byte, error) {
@@ -367,7 +405,7 @@ func (s *Server) statsMap() map[string]any {
 	return map[string]any{
 		"requests": req, "hit": s.hit.Load(), "miss": s.miss.Load(), "stale": s.stale.Load(), "bypass": s.bypass.Load(),
 		"hit_ratio": ratio, "upstream_calls": s.upstreamCalls.Load(), "upstream_errors": s.upstreamErrors.Load(),
-		"limiter_refused": s.refused.Load(), "client_errors": s.clientErrors.Load(),
+		"limiter_refused": s.refused.Load(), "derived": s.derived.Load(), "client_errors": s.clientErrors.Load(),
 		"cache_entries": n, "cache_bytes": b, "daily_used": used, "daily_cap": cap,
 	}
 }
@@ -379,7 +417,7 @@ func (s *Server) metrics(w http.ResponseWriter) {
 	for _, c := range []string{"hit", "miss", "stale", "bypass"} {
 		fmt.Fprintf(w, "avproxy_requests_total{cache=%q} %d\n", strings.ToUpper(c), m[c])
 	}
-	for _, k := range []string{"upstream_calls", "upstream_errors", "limiter_refused", "client_errors"} {
+	for _, k := range []string{"upstream_calls", "upstream_errors", "limiter_refused", "client_errors", "derived"} {
 		fmt.Fprintf(w, "# TYPE avproxy_%s_total counter\navproxy_%s_total %d\n", k, k, m[k])
 	}
 	for _, k := range []string{"cache_entries", "cache_bytes", "daily_used", "daily_cap"} {

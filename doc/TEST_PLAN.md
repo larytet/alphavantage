@@ -12,6 +12,9 @@ Levels: **unit** (package tests, fake clock, in-process fake upstream), **e2e** 
 | Store | put/get; expiry; persistence across reopen; corrupt file skipped; atomic write leaves no partial file; size cap evicts oldest expiry; stale entries past `stale_max` removed | FR-9, FR-13 |
 | Limiter | min interval spacing; wait beyond `max_wait` refused; daily cap; day rollover; counter persisted; penalty after rate-limit body | FR-6, FR-7, FR-12 |
 | Handler | MISS then HIT with one upstream call; TTL expiry refetch; error bodies not cached and relayed; stale served on 5xx, network error, rate-limit body, local limiter refusal; 429 with `Retry-After` when no stale entry; 100 concurrent identical requests give one upstream call; client `apikey` never reaches upstream; missing `function` gives 400; 405/404; `no-cache`, `only-if-cached`; retries on 5xx and each attempt counted; CSV passthrough; response headers | FR-1..FR-3, FR-5..FR-8, FR-10..FR-17 |
+| Key defaults | missing `outputsize` = compact, `datatype=json` = none, functions without `outputsize` get none | FR-2 |
+| Immutable | month/date/quarter rules at boundaries (current month, today, quarter + 120 days), other functions unaffected; past month stays HIT after 400 days while a running month expires; `no-cache` refreshes; switch off; TTL 0 respected | FR-21 |
+| Derive compact | 250 points to newest 100, order and metadata preserved, equals native compact; fewer than 100 kept; bad bodies refused; CSV; handler: served as HIT with `X-Cache-Derived`, no upstream call, stored, not from expired/other symbol/compact-to-full, `no-cache` bypasses | FR-22 |
 | Secrecy | key absent from logs and from error text when the upstream is unreachable | FR-5, FR-19 |
 | Stats | counters and metrics text reflect traffic | FR-18 |
 
@@ -35,6 +38,8 @@ Services: `emulator` (Alpha Vantage look-alike, deterministic data, counts calls
 | E12 | CSV request cached and served as `text/csv` | FR-14 |
 | E13 | `/_proxy/stats` and `/_proxy/metrics` match the traffic sent; `/_proxy/healthz` is 200 | FR-18, FR-20 |
 | E14 | Proxy container logs contain no key | FR-19 |
+| E16 | Past month of intraday still HIT after the 2 s class TTL; the running month MISS again; `no-cache` refreshes | FR-21 |
+| E17 | `full` then `compact` (explicit, default, CSV): emulator sees only the two full calls; compact has 100 newest points, `Compact` metadata, `X-Cache-Derived`; compact then full is two calls | FR-22 |
 | E15 | Concurrent mix of 200 requests over 10 keys during a TTL boundary: no 5xx, no body corruption, upstream calls at most keys x (windows) | NFR-4 |
 
 ## 3. Live test against the real API (`go test -tags=live ./live/...`)
